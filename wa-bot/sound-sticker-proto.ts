@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import pino from "pino";
 import makeWASocket, {
   prepareWAMessageMedia,
@@ -5,32 +6,50 @@ import makeWASocket, {
   type WAMessage,
 } from "@whiskeysockets/baileys";
 
-/**
- * Simbol internal agar hook proto.Message.encode hanya memodifikasi payload Sound Sticker
- * tanpa mengganggu pengiriman pesan WhatsApp standar lainnya.
- */
-const SOUND_STICKER_PAYLOAD = Symbol("AMBABOT_SOUND_STICKER_PAYLOAD");
-
-interface SoundStickerProtoPayload {
-  stickerMessage: proto.Message.IStickerMessage;
+interface PendingSoundAudio {
   audioMessage: proto.Message.IAudioMessage;
+  emoji?: string;
+  expiresAt: number;
 }
 
-type SoundStickerEnvelope = proto.IMessage & {
-  [SOUND_STICKER_PAYLOAD]?: SoundStickerProtoPayload;
-};
+/**
+ * Peta sementara (berdasarkan SHA-256 file WebP) agar sock.sendMessage({ sticker })
+ * dapat berjalan normal (membuat messageContextInfo, messageSecret, stickerSentTs,
+ * mediatype="sticker", & deviceSentMessage) sementara hook proto.Message.encode
+ * membungkus ulang stickerMessage ke format Sound Sticker WhatsApp (field 134).
+ */
+const pendingSoundBySha256 = new Map<string, PendingSoundAudio>();
+const PENDING_TTL_MS = 60_000;
 
 let hookInstalled = false;
 
+function toSha256Key(bytes?: Uint8Array | null): string | null {
+  if (!bytes || bytes.length === 0) return null;
+  return Buffer.from(bytes).toString("base64");
+}
+
+function pruneExpiredPending(): void {
+  const now = Date.now();
+  for (const [key, val] of pendingSoundBySha256.entries()) {
+    if (val.expiresAt < now) {
+      pendingSoundBySha256.delete(key);
+    }
+  }
+}
+
 /**
- * Pasang hook non-destruktif pada proto.Message.encode untuk menyusun struktur Protobuf
- * WhatsApp Sound Sticker (2026 — Baileys Issue #2932):
+ * Pasang hook non-destruktif pada proto.Message.encode sesuai wire-format resmi
+ * WhatsApp Sound Sticker (terverifikasi end-to-end pada Baileys Issue #2932):
  *
  *   proto.Message (outer)
+ *   ├─ field 35 (messageContextInfo — dipertahankan dari sock.sendMessage)
  *   └─ field 134 (FutureProofMessage, wireType 2 -> tag 1074)
  *      └─ field 1 (inner proto.Message, wireType 2 -> tag 10)
  *         └─ field 26 (StickerMessage, wireType 2 -> tag 210)
- *            └─ field 26 (embedded AudioMessage Opus, wireType 2 -> tag 210)
+ *            ├─ [seluruh field standar StickerMessage + isAnimated: true]
+ *            ├─ field 24 (varint = 0 — wajib di semua sampel WA resmi)
+ *            ├─ field 25 (bytes UTF-8 emoji, mis. "🎵")
+ *            └─ field 26 (embedded AudioMessage: audio/ogg; codecs=opus, ptt unset)
  */
 export function installSoundStickerProtoHook(): void {
   if (hookInstalled) return;
@@ -42,71 +61,101 @@ export function installSoundStickerProtoHook(): void {
     message: proto.IMessage,
     writer?: Parameters<typeof proto.Message.encode>[1]
   ) {
-    const envelope = message as SoundStickerEnvelope | null | undefined;
-    const payload = envelope?.[SOUND_STICKER_PAYLOAD];
+    const shaKey = toSha256Key(message?.stickerMessage?.fileSha256);
+    const pending = shaKey ? pendingSoundBySha256.get(shaKey) : undefined;
 
-    if (!payload) {
+    if (!pending || !message?.stickerMessage) {
       return originalEncode(message, writer);
     }
 
     const w = writer ?? originalEncode({});
 
+    // 1. Encode seluruh field outer selain stickerMessage (mis. field 35 messageContextInfo)
+    const outerRest: proto.IMessage = { ...message };
+    delete outerRest.stickerMessage;
+    if (Object.keys(outerRest).length > 0) {
+      originalEncode(outerRest, w);
+    }
+
+    // 2. Pastikan isAnimated aktif pada StickerMessage
+    const normalizedSticker: proto.Message.IStickerMessage = {
+      ...message.stickerMessage,
+      mimetype: "image/webp",
+      width: message.stickerMessage.width || 512,
+      height: message.stickerMessage.height || 512,
+      isAnimated: true,
+    };
+
     const stickerBaseBytes = proto.Message.StickerMessage.encode(
-      payload.stickerMessage
-    ).finish();
-    const audioBytes = proto.Message.AudioMessage.encode(
-      payload.audioMessage
+      normalizedSticker
     ).finish();
 
-    // Sisipkan field 26 (AudioMessage) ke dalam StickerMessage
-    const audioFieldBytes = originalEncode({})
-      .uint32((26 << 3) | 2)
-      .bytes(audioBytes)
-      .finish();
+    // 3. Encode AudioMessage (pastikan ptt unset & mimetype persis "audio/ogg; codecs=opus")
+    const normalizedAudio: proto.Message.IAudioMessage = {
+      ...pending.audioMessage,
+      mimetype: "audio/ogg; codecs=opus",
+    };
+    delete normalizedAudio.ptt;
+
+    const audioBytes = proto.Message.AudioMessage.encode(
+      normalizedAudio
+    ).finish();
+
+    // 4. Tambah field 24 (varint 0), field 25 (emoji UTF-8), & field 26 (AudioMessage)
+    const extraStickerWriter = originalEncode({})
+      .uint32((24 << 3) | 0)
+      .uint32(0);
+
+    if (pending.emoji) {
+      extraStickerWriter
+        .uint32((25 << 3) | 2)
+        .bytes(Buffer.from(pending.emoji, "utf8"));
+    }
+
+    extraStickerWriter.uint32((26 << 3) | 2).bytes(audioBytes);
+
     const combinedStickerBytes = Buffer.concat([
       stickerBaseBytes,
-      audioFieldBytes,
+      extraStickerWriter.finish(),
     ]);
 
-    // Bungkus StickerMessage pada field 26 di inner proto.Message
+    // 5. Bungkus inner proto.Message { 26: combinedStickerBytes }
     const innerMessageBytes = originalEncode({})
       .uint32((26 << 3) | 2)
       .bytes(combinedStickerBytes)
       .finish();
 
-    // Bungkus inner proto.Message pada field 1 di FutureProofMessage
+    // 6. Bungkus FutureProofMessage { 1: innerMessageBytes }
     const futureProofBytes = originalEncode({})
       .uint32((1 << 3) | 2)
       .bytes(innerMessageBytes)
       .finish();
 
-    // Tulis FutureProofMessage pada field 134 di outer proto.Message
+    // 7. Tulis ke outer proto.Message pada field 134
     w.uint32((134 << 3) | 2).bytes(futureProofBytes);
-
-    // Pertahankan messageContextInfo (deviceListMetadata / messageSecret) bila disisipkan Baileys
-    if (message.messageContextInfo) {
-      originalEncode({ messageContextInfo: message.messageContextInfo }, w);
-    }
 
     return w;
   };
 }
 
 /**
- * Helper untuk membuat objek pesan Sound Sticker (juga dipakai unit test encoder).
+ * Helper pendaftaran pending audio (juga digunakan oleh automated wire test).
  */
-export function buildSoundStickerMessageObject(
-  stickerMessage: proto.Message.IStickerMessage,
-  audioMessage: proto.Message.IAudioMessage
-): SoundStickerEnvelope {
-  const envelope: SoundStickerEnvelope = {};
-  Object.defineProperty(envelope, SOUND_STICKER_PAYLOAD, {
-    value: { stickerMessage, audioMessage } satisfies SoundStickerProtoPayload,
-    enumerable: false,
-    configurable: false,
-    writable: false,
+export function registerPendingSoundAudio(
+  fileSha256: Uint8Array,
+  audioMessage: proto.Message.IAudioMessage,
+  emoji = "🎵"
+): () => void {
+  pruneExpiredPending();
+  const key = Buffer.from(fileSha256).toString("base64");
+  pendingSoundBySha256.set(key, {
+    audioMessage,
+    emoji,
+    expiresAt: Date.now() + PENDING_TTL_MS,
   });
-  return envelope;
+  return () => {
+    pendingSoundBySha256.delete(key);
+  };
 }
 
 export interface SendSoundStickerParams {
@@ -114,11 +163,13 @@ export interface SendSoundStickerParams {
   audioBuffer: Buffer;
   durationSec: number;
   quotedMsg?: WAMessage;
+  emoji?: string;
 }
 
 /**
- * Unggah Animated WebP & Audio OGG/Opus ke CDN WhatsApp lalu kirim sebagai Native Sound Sticker
- * melalui sock.relayMessage().
+ * Unggah Audio OGG/Opus via prepareWAMessageMedia lalu kirim stiker via sock.sendMessage({ sticker })
+ * agar seluruh metadata stanza (mediatype="sticker", messageSecret, stickerSentTs, deviceSentMessage)
+ * dibuat utuh oleh Baileys dan otomatis dibungkus ke Sound Sticker field 134 saat encode.
  */
 export async function sendSoundSticker(
   sock: ReturnType<typeof makeWASocket>,
@@ -128,56 +179,44 @@ export async function sendSoundSticker(
   installSoundStickerProtoHook();
 
   const silentLogger = pino({ level: "silent" });
-  const uploadOpts = {
-    upload: sock.waUploadToServer,
-    logger: silentLogger,
-  };
+  const audioUpload = await prepareWAMessageMedia(
+    {
+      audio: params.audioBuffer,
+      mimetype: "audio/ogg; codecs=opus",
+      ptt: false,
+    },
+    {
+      upload: sock.waUploadToServer,
+      logger: silentLogger,
+    }
+  );
 
-  const [stickerUpload, audioUpload] = await Promise.all([
-    prepareWAMessageMedia({ sticker: params.webpBuffer }, uploadOpts),
-    prepareWAMessageMedia(
-      {
-        audio: params.audioBuffer,
-        mimetype: "audio/ogg; codecs=opus",
-        ptt: false,
-      },
-      uploadOpts
-    ),
-  ]);
-
-  if (!stickerUpload.stickerMessage || !audioUpload.audioMessage) {
-    throw new Error("Gagal mengunggah media stiker atau audio ke server WhatsApp.");
+  if (!audioUpload.audioMessage) {
+    throw new Error("Gagal mengunggah audio OGG/Opus ke server WhatsApp.");
   }
-
-  const contextInfo: proto.IContextInfo | undefined = params.quotedMsg?.key?.id
-    ? {
-        stanzaId: params.quotedMsg.key.id,
-        participant:
-          params.quotedMsg.key.participant ||
-          (!remoteJid.endsWith("@g.us") ? remoteJid : undefined),
-        quotedMessage: params.quotedMsg.message ?? undefined,
-      }
-    : undefined;
-
-  const stickerMessage: proto.Message.IStickerMessage = {
-    ...stickerUpload.stickerMessage,
-    mimetype: "image/webp",
-    width: 512,
-    height: 512,
-    isAnimated: true,
-    ...(contextInfo ? { contextInfo } : {}),
-  };
 
   const audioMessage: proto.Message.IAudioMessage = {
     ...audioUpload.audioMessage,
     mimetype: "audio/ogg; codecs=opus",
     seconds: Math.max(1, Math.round(params.durationSec)),
-    ptt: false,
   };
+  delete audioMessage.ptt;
 
-  const envelope = buildSoundStickerMessageObject(stickerMessage, audioMessage);
+  // Hitung SHA-256 WebP yang persis sama dengan fileSha256 yang akan dihasilkan sock.sendMessage
+  const webpSha256 = crypto.createHash("sha256").update(params.webpBuffer).digest();
+  const unregister = registerPendingSoundAudio(
+    webpSha256,
+    audioMessage,
+    params.emoji ?? "🎵"
+  );
 
-  await sock.relayMessage(remoteJid, envelope, {
-    additionalAttributes: { mediatype: "sticker" },
-  });
+  try {
+    await sock.sendMessage(
+      remoteJid,
+      { sticker: params.webpBuffer },
+      params.quotedMsg ? { quoted: params.quotedMsg } : undefined
+    );
+  } finally {
+    unregister();
+  }
 }
