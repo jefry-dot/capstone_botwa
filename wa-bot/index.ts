@@ -34,9 +34,19 @@ import {
   createQuoteBubbleSticker,
   createBratSticker,
   createBreakingNewsSticker,
+  renderMemeOverlayPng,
   type StickerExifOptions,
   type StickerResult,
 } from "../src/lib/sticker-processor";
+import {
+  extractVideoKeyFrame,
+  processVideoToAnimatedSticker,
+  extractStickerOpusAudio,
+} from "./video-processor";
+import {
+  installSoundStickerProtoHook,
+  sendSoundSticker,
+} from "./sound-sticker-proto";
 import type { StickerCommandType, StickerLogInsert } from "../src/types/database";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -102,6 +112,12 @@ const HELP_MESSAGE = [
   "• `/aimeme` → AI otomatis bikin caption meme dari foto",
   "• `/roast` → AI otomatis roasting foto secara lucu",
   "• `/news Headline Berita` → Frame TV Breaking News",
+  "",
+  "🎬 *Kirim atau Reply Video / GIF dengan Caption:*",
+  "• `/svideo` → Stiker animasi bergerak (bisa `/svideo crop` atau `/svideo Atas | Bawah`)",
+  "• `/ssound` → Stiker animasi bersuara (Sound Sticker WA terbaru!)",
+  "• `/aimemevideo` → AI bikin caption meme di atas video bergerak + suara!",
+  "• `/aroastvideo` → AI roasting video jadi stiker animasi + suara",
   "",
   "💬 *Kirim Teks Saja (atau Reply Pesan):*",
   "• `/qc Isi pesan chat` → Stiker bubble chat WA",
@@ -356,6 +372,7 @@ function extractTextAndCaption(content: proto.IMessage): string {
     content.conversation ||
     content.extendedTextMessage?.text ||
     content.imageMessage?.caption ||
+    content.videoMessage?.caption ||
     ""
   ).trim();
 }
@@ -364,6 +381,7 @@ function getQuotedContext(content: proto.IMessage): proto.IContextInfo | null {
   return (
     content.extendedTextMessage?.contextInfo ||
     content.imageMessage?.contextInfo ||
+    content.videoMessage?.contextInfo ||
     null
   );
 }
@@ -385,6 +403,19 @@ function isImageCommand(lower: string): boolean {
   );
 }
 
+function isVideoCommand(lower: string): boolean {
+  return (
+    lower === "/svideo" ||
+    lower.startsWith("/svideo ") ||
+    lower === "/ssound" ||
+    lower.startsWith("/ssound ") ||
+    lower === "/aimemevideo" ||
+    lower.startsWith("/aimemevideo ") ||
+    lower === "/aroastvideo" ||
+    lower.startsWith("/aroastvideo ")
+  );
+}
+
 function isCommandText(text: string): boolean {
   const lower = text.trim().toLowerCase();
   return (
@@ -397,7 +428,8 @@ function isCommandText(text: string): boolean {
     lower.startsWith("/qc ") ||
     lower === "/brat" ||
     lower.startsWith("/brat ") ||
-    isImageCommand(lower)
+    isImageCommand(lower) ||
+    isVideoCommand(lower)
   );
 }
 
@@ -474,10 +506,10 @@ async function startBot() {
         fs.unlinkSync(QR_PNG_PATH);
       }
       console.log(
-        "\n✅ [WA-BOT] TERHUBUNG! Bot siap menerima perintah (/help, /stiker, /aimeme, /qc, /brat, /news, /link, /status)."
+        "\n✅ [WA-BOT] TERHUBUNG! Bot siap menerima perintah (/help, /stiker, /aimeme, /svideo, /ssound, /aimemevideo, /qc, /brat, /news, /link, /status)."
       );
       console.log(
-        "   Sinkronisasi Pro Plan, Custom EXIF, & Dashboard Admin aktif.\n"
+        "   Sinkronisasi Pro Plan, Custom EXIF, Sound Sticker Protobuf, & Dashboard Admin aktif.\n"
       );
     }
 
@@ -550,10 +582,12 @@ async function handleIncomingMessage(
   const text = extractTextAndCaption(content);
   const lower = text.toLowerCase();
   const hasDirectImage = Boolean(content.imageMessage);
+  const hasDirectVideo = Boolean(content.videoMessage);
 
   const quotedCtx = getQuotedContext(content);
   const quotedContent = unwrapMessageContent(quotedCtx?.quotedMessage);
   const hasQuotedImage = Boolean(quotedContent?.imageMessage);
+  const hasQuotedVideo = Boolean(quotedContent?.videoMessage);
   const quotedText = quotedContent ? extractTextAndCaption(quotedContent) : "";
 
   // Abaikan seluruh pesan (baik di DM maupun di GRUP) yang tidak diawali perintah valid
@@ -563,7 +597,7 @@ async function handleIncomingMessage(
 
   console.log(
     `📩 [WA-BOT] ${isGroup ? "[GRUP]" : "[DM]"} ${profileName} (${waId}): ${
-      hasDirectImage ? "[FOTO] " : ""
+      hasDirectVideo ? "[VIDEO] " : hasDirectImage ? "[FOTO] " : ""
     }${text}`
   );
 
@@ -732,7 +766,59 @@ async function handleIncomingMessage(
     return;
   }
 
-  // 8. Handler Foto Langsung ATAU Reply Foto dengan Perintah Gambar
+  // 8. Handler Video / GIF Langsung ATAU Reply Video (/svideo, /ssound, /aimemevideo, /aroastvideo)
+  //    Juga otomatis melayani jika user mengirim video dengan caption /stiker, /crop, /aimeme, atau /roast
+  const isVideoTarget =
+    isVideoCommand(lower) ||
+    (!hasDirectImage && !hasQuotedImage && (hasDirectVideo || hasQuotedVideo));
+
+  if (isVideoTarget) {
+    if (!hasDirectVideo && !hasQuotedVideo) {
+      await sock.sendMessage(
+        remoteJid,
+        {
+          text: [
+            "🎬 Perintah ini membutuhkan video atau GIF.",
+            "Kirim video pendek dengan caption perintah tersebut, atau *reply* sebuah video/GIF dengan perintahnya.",
+            "",
+            "Contoh:",
+            "• Kirim/reply video dengan `/svideo` (stiker animasi WebP)",
+            "• Kirim/reply video dengan `/ssound` (stiker animasi bersuara WA terbaru!)",
+            "• Kirim/reply video dengan `/aimemevideo` atau `/aroastvideo` (stiker video meme AI + suara)",
+          ].join("\n"),
+        },
+        { quoted: msg }
+      );
+      return;
+    }
+
+    const targetVideoMsg: WAMessage = hasDirectVideo
+      ? msg
+      : ({
+          key: {
+            remoteJid,
+            id: quotedCtx?.stanzaId || messageId,
+            participant: quotedCtx?.participant || undefined,
+          },
+          message: quotedContent!,
+        } as WAMessage);
+
+    await handleVideoSticker(
+      sock,
+      msg,
+      targetVideoMsg,
+      remoteJid,
+      waId,
+      profileName,
+      messageId,
+      text,
+      settings,
+      linkedMember
+    );
+    return;
+  }
+
+  // 9. Handler Foto Langsung ATAU Reply Foto dengan Perintah Gambar
   if (isImageCommand(lower)) {
     if (!hasDirectImage && !hasQuotedImage) {
       await sock.sendMessage(
@@ -1090,4 +1176,245 @@ async function handleImageSticker(
   }
 }
 
+// ============================================================================
+// Handler: Mode Video & Sound Sticker (/svideo, /ssound, /aimemevideo, /aroastvideo)
+// ============================================================================
+const MAX_VIDEO_INPUT_BYTES = 15 * 1024 * 1024; // Maksimal 15 MB agar FFmpeg tetap responsif
+
+async function handleVideoSticker(
+  sock: ReturnType<typeof makeWASocket>,
+  originalMsg: WAMessage,
+  mediaMsg: WAMessage,
+  remoteJid: string,
+  waId: string,
+  profileName: string,
+  messageId: string,
+  rawCaption: string,
+  settings: BotSettings,
+  linkedMember: LinkedWaMember | null
+) {
+  await upsertWaUser(waId, profileName);
+
+  const caption = rawCaption.trim();
+  const lower = caption.toLowerCase();
+  const totalStart = Date.now();
+  const exif = resolveMemberExif(linkedMember);
+
+  const isAiVideo =
+    lower === "/aimemevideo" ||
+    lower.startsWith("/aimemevideo ") ||
+    lower === "/aroastvideo" ||
+    lower.startsWith("/aroastvideo ") ||
+    lower === "/aimeme" ||
+    lower.startsWith("/aimeme ") ||
+    lower === "/roast" ||
+    lower.startsWith("/roast ");
+
+  const explicitSound =
+    lower === "/ssound" || lower.startsWith("/ssound ");
+
+  const wantsSound = explicitSound || isAiVideo;
+
+  const commandType: StickerCommandType = isAiVideo
+    ? "ai_meme_video"
+    : explicitSound
+      ? "sound_sticker"
+      : "video_sticker";
+
+  let loggedCaption: string | null = caption ? caption.slice(0, 200) : null;
+
+  // Cek batas ukuran video dari metadata sebelum mengunduh
+  const videoProto = unwrapMessageContent(mediaMsg.message)?.videoMessage;
+  const rawLength = Number(videoProto?.fileLength ?? 0);
+  if (rawLength > MAX_VIDEO_INPUT_BYTES) {
+    await sock.sendMessage(
+      remoteJid,
+      {
+        text: "⚠️ Ukuran video terlalu besar (maksimal *15 MB*). Potong durasi video terlebih dahulu lalu kirim ulang ya.",
+      },
+      { quoted: originalMsg }
+    );
+    return;
+  }
+
+  let aiQuotaRateKey: string | null = null;
+
+  if (isAiVideo) {
+    if (!settings.ai_meme_enabled) {
+      await sock.sendMessage(
+        remoteJid,
+        {
+          text: "⏸️ Fitur AI Vision (`/aimemevideo` & `/aroastvideo`) sedang dinonaktifkan sementara oleh Admin. Mode `/svideo` dan `/ssound` tetap bisa dipakai!",
+        },
+        { quoted: originalMsg }
+      );
+      return;
+    }
+
+    const effectiveLimit = linkedMember?.isProActive
+      ? settings.daily_pro_ai_limit
+      : settings.daily_ai_limit_per_user;
+
+    const rateKey = `wa:${waId}`;
+    const quota = await consumeAiQuota(rateKey, effectiveLimit);
+    if (!quota.allowed) {
+      const upsellMsg = linkedMember?.isProActive
+        ? `⏳ Kuota harian AI Vision Pro kamu sudah habis (${quota.limit}x/hari). Reset otomatis pukul 00:00 WIB.`
+        : `⏳ Kuota harian AI Vision gratis kamu sudah habis (${quota.limit}x/hari).\n\n👑 Mau kuota *${settings.daily_pro_ai_limit}x/hari*, durasi video stiker lebih panjang (7 detik), & custom nama pack EXIF? Upgrade ke *PRO CREATOR* di:\n${APP_URL}/register?plan=pro`;
+
+      await sock.sendMessage(
+        remoteJid,
+        { text: upsellMsg },
+        { quoted: originalMsg }
+      );
+      return;
+    }
+
+    aiQuotaRateKey = rateKey;
+  }
+
+  try {
+    const mediaBuffer = (await downloadMediaMessage(
+      mediaMsg,
+      "buffer",
+      {},
+      {
+        logger: pino({ level: "silent" }),
+        reuploadRequest: sock.updateMediaMessage,
+      }
+    )) as Buffer;
+
+    if (mediaBuffer.byteLength > MAX_VIDEO_INPUT_BYTES) {
+      throw new Error("Video melebihi batas 15 MB.");
+    }
+
+    // Durasi maksimal: Free 5 detik, Pro Creator 7 detik
+    const maxDurationSec = linkedMember?.isProActive ? 7 : 5;
+    const isCoverMode =
+      lower === "/crop" ||
+      lower.startsWith("/crop ") ||
+      /\bcrop\b/i.test(caption.replace(/^\/\S+\s*/, ""));
+
+    let overlayPngBuffer: Buffer | undefined;
+
+    if (isAiVideo) {
+      const aiMode: AiMemeMode =
+        lower.startsWith("/aroastvideo") || lower.startsWith("/roast")
+          ? "roast"
+          : "aimeme";
+      const keyFrame = await extractVideoKeyFrame(mediaBuffer);
+      const aiCaption = await generateAiMemeCaption(keyFrame, aiMode);
+      loggedCaption = `[${aiMode}:video] ${aiCaption.topText} | ${aiCaption.bottomText}`.slice(
+        0,
+        200
+      );
+      overlayPngBuffer = await renderMemeOverlayPng(
+        aiCaption.topText,
+        aiCaption.bottomText
+      );
+    } else if (caption.includes("|")) {
+      const cleaned = caption.replace(/^\/\S+\s*/i, "");
+      const [topText = "", bottomText = ""] = cleaned
+        .split("|")
+        .map((s) => s.trim());
+      if (topText || bottomText) {
+        overlayPngBuffer = await renderMemeOverlayPng(topText, bottomText);
+      }
+    }
+
+    const [videoResult, audioResult] = await Promise.all([
+      processVideoToAnimatedSticker(mediaBuffer, {
+        mode: isCoverMode ? "cover" : "contain",
+        maxDurationSec,
+        overlayPngBuffer,
+        exif,
+      }),
+      wantsSound
+        ? extractStickerOpusAudio(mediaBuffer, maxDurationSec)
+        : Promise.resolve(null),
+    ]);
+
+    let sentAsSound = false;
+
+    if (wantsSound && audioResult) {
+      await sendSoundSticker(sock, remoteJid, {
+        webpBuffer: videoResult.webpBuffer,
+        audioBuffer: audioResult.audioBuffer,
+        durationSec: Math.min(videoResult.durationSec, audioResult.durationSec),
+        quotedMsg: originalMsg,
+      });
+      sentAsSound = true;
+    } else {
+      await sock.sendMessage(
+        remoteJid,
+        { sticker: videoResult.webpBuffer },
+        { quoted: originalMsg }
+      );
+
+      if (explicitSound && !audioResult) {
+        await sock.sendMessage(
+          remoteJid,
+          {
+            text: "ℹ️ Video/GIF ini tidak memiliki track suara, jadi otomatis dikirim sebagai stiker animasi bergerak.",
+          },
+          { quoted: originalMsg }
+        );
+      }
+    }
+
+    const totalProcessMs = Date.now() - totalStart;
+    const totalSizeKb = Number(
+      (
+        videoResult.sizeKb + (sentAsSound && audioResult ? audioResult.sizeKb : 0)
+      ).toFixed(2)
+    );
+
+    await insertStickerLog({
+      wa_id: waId,
+      user_id: linkedMember?.userId ?? null,
+      wa_message_id: messageId,
+      source: "whatsapp",
+      command_type: commandType,
+      caption_text: loggedCaption,
+      status: "success",
+      processing_time_ms: totalProcessMs,
+      file_size_kb: totalSizeKb,
+    });
+
+    console.log(
+      `✅ [WA-BOT ${commandType}] Terkirim (${totalSizeKb} KB, ${totalProcessMs} ms)${
+        sentAsSound ? " [SOUND 🔊]" : " [ANIM]"
+      }${linkedMember?.isProActive ? " [PRO]" : ""}`
+    );
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : "Unknown error";
+    console.error(`[WA-BOT Video - ${commandType}] Error:`, errMsg);
+
+    if (aiQuotaRateKey) {
+      await refundAiQuota(aiQuotaRateKey);
+    }
+
+    await insertStickerLog({
+      wa_id: waId,
+      user_id: linkedMember?.userId ?? null,
+      wa_message_id: messageId,
+      source: "whatsapp",
+      command_type: commandType,
+      caption_text: loggedCaption,
+      status: "failed",
+      error_message: errMsg.slice(0, 500),
+      processing_time_ms: Date.now() - totalStart,
+    });
+
+    await sock.sendMessage(
+      remoteJid,
+      {
+        text: "Waduh, gagal memproses videomu jadi stiker 😅 Pastikan video tidak rusak, durasinya pendek (<15 MB), lalu coba kirim ulang ya.",
+      },
+      { quoted: originalMsg }
+    );
+  }
+}
+
+installSoundStickerProtoHook();
 void startBot();

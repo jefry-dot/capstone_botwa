@@ -7,7 +7,10 @@ export type StickerCommandType =
   | "ai_meme"
   | "quote_chat"
   | "brat_text"
-  | "breaking_news";
+  | "breaking_news"
+  | "video_sticker"
+  | "sound_sticker"
+  | "ai_meme_video";
 
 export type StickerStatus = "success" | "failed";
 

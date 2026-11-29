@@ -96,7 +96,26 @@ function buildWhatsAppExifPayload(
   return Buffer.concat([exifHeader, jsonBuf]);
 }
 
-function injectWhatsAppStickerExif(
+function stripExistingExifChunks(bodyWithoutRiffHeader: Buffer): Buffer {
+  const kept: Buffer[] = [];
+  let offset = 0;
+  while (offset + 8 <= bodyWithoutRiffHeader.length) {
+    const fourCC = bodyWithoutRiffHeader.toString("ascii", offset, offset + 4);
+    const size = bodyWithoutRiffHeader.readUInt32LE(offset + 4);
+    const paddedSize = size + (size % 2);
+    const chunkEnd = Math.min(
+      bodyWithoutRiffHeader.length,
+      offset + 8 + paddedSize
+    );
+    if (fourCC !== "EXIF") {
+      kept.push(bodyWithoutRiffHeader.subarray(offset, chunkEnd));
+    }
+    offset = chunkEnd;
+  }
+  return Buffer.concat(kept);
+}
+
+export function injectWhatsAppStickerExif(
   webpBuffer: Buffer,
   exif?: StickerExifOptions
 ): Buffer {
@@ -122,8 +141,9 @@ function injectWhatsAppStickerExif(
     let bodyWithoutRiffHeader: Buffer;
 
     if (firstChunkFourCC === "VP8X") {
-      // Sudah extended WebP: aktifkan bit flag EXIF (0x08) pada byte ke-20
-      const cloned = Buffer.from(webpBuffer.subarray(12));
+      // Sudah extended WebP (termasuk Animated WebP ANIM/ANMF): bersihkan EXIF lama lalu aktifkan flag EXIF (0x08)
+      const cleanedBody = stripExistingExifChunks(webpBuffer.subarray(12));
+      const cloned = Buffer.from(cleanedBody);
       cloned[8] = cloned[8] | 0x08;
       bodyWithoutRiffHeader = Buffer.concat([cloned, exifChunk]);
     } else {
@@ -320,6 +340,17 @@ function buildMemeSvg(topText?: string, bottomText?: string): Buffer {
   `;
 
   return Buffer.from(svg);
+}
+
+/**
+ * Render overlay teks meme (512x512 PNG transparan) untuk ditempel ke atas video FFmpeg.
+ */
+export async function renderMemeOverlayPng(
+  topText?: string,
+  bottomText?: string
+): Promise<Buffer> {
+  const svg = buildMemeSvg(topText, bottomText);
+  return sharp(svg).resize(512, 512).png().toBuffer();
 }
 
 export async function processImageToSticker(

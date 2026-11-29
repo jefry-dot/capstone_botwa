@@ -81,12 +81,27 @@ const STICKER_MODES = [
     desc: "Konversi foto presisi 512×512 WebP di bawah 100 KB — utuh transparan (contain), kotak penuh (cover), maupun teks meme tebal.",
     span: "lg:col-span-4",
   },
+  {
+    num: "06",
+    tag: "NEW // VIDEO & SOUND",
+    tagBg: "bg-[#161614] text-[#B9F32B]",
+    title: "Video, Sound Sticker 🔊 & AI Meme Video",
+    cmd: ["/svideo", "/ssound", "/aimemevideo", "/aroastvideo"],
+    prefill: "/help",
+    desc: "Kirim atau reply video/GIF di WA: buat stiker animasi WebP <500 KB (/svideo), stiker bersuara protokol terbaru WA (/ssound), hingga stiker video meme yang caption-nya dikarang otomatis oleh Gemini Vision (/aimemevideo) + Custom EXIF Pro!",
+    span: "lg:col-span-12",
+  },
 ];
 
 const COMPARISON_ROWS = [
   { feature: "Potong foto jadi stiker polos", waNative: true, ambabot: true },
   {
     feature: "AI baca foto & karang teks meme / roast",
+    waNative: false,
+    ambabot: true,
+  },
+  {
+    feature: "Video + Sound Sticker + AI Caption otomatis (/ssound, /aimemevideo)",
     waNative: false,
     ambabot: true,
   },
@@ -304,7 +319,7 @@ export default function CompanyProfilePage() {
 
           <div className="grid grid-cols-3 gap-3 pt-2">
             <div className="zine-card-sm p-3">
-              <p className="font-display text-2xl font-bold">5</p>
+              <p className="font-display text-2xl font-bold">6</p>
               <p className="font-mono text-[10px] uppercase text-[#5C584F]">
                 Mode Perintah
               </p>
@@ -336,7 +351,7 @@ export default function CompanyProfilePage() {
                 </h3>
               </div>
               <span className="border-2 border-[#161614] bg-[#B9F32B] px-2 py-0.5 font-mono text-[10px] font-bold">
-                V4.0
+                V5.0
               </span>
             </div>
 

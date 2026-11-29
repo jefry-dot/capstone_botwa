@@ -34,6 +34,18 @@ const COMMAND_BADGE: Record<
     label: "Breaking News",
     className: "bg-[#EB3B2E] text-white",
   },
+  video_sticker: {
+    label: "Video Sticker",
+    className: "bg-[#161614] text-[#F5F0E6]",
+  },
+  sound_sticker: {
+    label: "Sound Sticker 🔊",
+    className: "bg-[#B9F32B] text-[#161614]",
+  },
+  ai_meme_video: {
+    label: "AI Meme Video",
+    className: "bg-[#FFD646] text-[#161614]",
+  },
   meme_text: {
     label: "Classic Meme",
     className: "bg-[#EFE7D8] text-[#161614]",
