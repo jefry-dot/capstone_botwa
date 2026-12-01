@@ -11,6 +11,7 @@ import makeWASocket, {
   DisconnectReason,
   downloadMediaMessage,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   useMultiFileAuthState,
   type WAMessage,
   type proto,
@@ -445,7 +446,10 @@ async function startBot() {
   }
 
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-  const { version } = await fetchLatestBaileysVersion();
+  const waWebRes = await fetchLatestWaWebVersion({}).catch(() => null);
+  const { version } = waWebRes?.isLatest
+    ? waWebRes
+    : await fetchLatestBaileysVersion();
 
   const sock = makeWASocket({
     version,
